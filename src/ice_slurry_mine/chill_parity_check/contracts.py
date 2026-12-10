@@ -54,3 +54,6 @@ class FaultReplayReport:
     rollback_isolated_downstream: bool
     all_faults_passed: bool
     details: Dict[str, object]
+    concurrent_multishift_isolated: bool = True
+    restart_resume_parity: bool = True
+    empty_batch_decay_stable: bool = True

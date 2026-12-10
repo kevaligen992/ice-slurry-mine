@@ -117,14 +117,17 @@ class PumpLossAccumulator:
         config: Optional[AccumulatorConfig] = None,
         initial_weights: Tuple[float, float, float, float] = DEFAULT_WEIGHTS,
         calibration_epoch: int = 1,
+        step_index: int = 0,
     ) -> None:
         self._config = config or AccumulatorConfig()
         self._config.validate()
         if len(initial_weights) != _DIM:
             raise PumpLossAccumError("initial_weights must have length 4")
+        if step_index < 0:
+            raise PumpLossAccumError("step_index must be non-negative")
         self._weights: Tuple[float, float, float, float] = tuple(float(w) for w in initial_weights)
         self._calibration_epoch = calibration_epoch
-        self._step_index = 0
+        self._step_index = int(step_index)
         self._pending: Dict[str, GradientSample] = {}
 
     @property
@@ -176,16 +179,19 @@ class PumpLossAccumulator:
             )
         self._calibration_epoch = calibration_epoch
         before = self._weights
-        effective_lr = scheduled_learning_rate(
-            self._config.base_lr, self._config.decay_rate, self._step_index
-        )
         if not self._pending:
+            # A genuinely empty batch performs no weight update and therefore must
+            # not consume a decay step: the inverse-time schedule is driven by the
+            # business step counter, not by the raw epoch number.  Report the rate
+            # of the step actually in force so consecutive empties stay identical.
             return ShiftStepReceipt(
                 shift_id=shift_id,
                 calibration_epoch=self._calibration_epoch,
                 step_index=self._step_index,
                 sample_count=0,
-                effective_lr=effective_lr,
+                effective_lr=scheduled_learning_rate(
+                    self._config.base_lr, self._config.decay_rate, self._step_index
+                ),
                 raw_grad_norm=0.0,
                 clipped_grad_norm=0.0,
                 was_clipped=False,
@@ -193,6 +199,10 @@ class PumpLossAccumulator:
                 weights_before=before,
                 weights_after=before,
             )
+
+        effective_lr = scheduled_learning_rate(
+            self._config.base_lr, self._config.decay_rate, self._step_index
+        )
 
         ordered = sorted(self._pending.values(), key=lambda s: s.canonical_key)
         count = len(ordered)
@@ -240,7 +250,7 @@ class PumpLossAccumulator:
         self,
         target_epoch: int,
         restored_weights: Tuple[float, float, float, float],
-        restored_step_index: int = 0,
+        restored_step_index: Optional[int] = None,
     ) -> None:
         """Clear pending microbatch gradients and restore fenced weights on rollback."""
         if target_epoch < 0:
@@ -250,4 +260,34 @@ class PumpLossAccumulator:
         self._pending.clear()
         self._calibration_epoch = target_epoch
         self._weights = tuple(float(w) for w in restored_weights)
-        self._step_index = max(0, int(restored_step_index))
+        if restored_step_index is None:
+            self._step_index = 0
+        else:
+            self._step_index = max(0, int(restored_step_index))
+
+    def snapshot_state(self) -> Dict[str, object]:
+        """Return a JSON-serialisable checkpoint of weights, epoch fence, and decay cursor."""
+        return {
+            "weights": list(self._weights),
+            "calibration_epoch": self._calibration_epoch,
+            "step_index": self._step_index,
+            "pending_reading_ids": sorted(self._pending),
+        }
+
+    def clone(self) -> "PumpLossAccumulator":
+        """Return an independent copy (pending clues dropped) for transactional staging."""
+        return PumpLossAccumulator(
+            config=self._config,
+            initial_weights=self._weights,
+            calibration_epoch=self._calibration_epoch,
+            step_index=self._step_index,
+        )
+
+    def adopt(self, other: "PumpLossAccumulator") -> None:
+        """Overwrite this accumulator with another's committed state."""
+        if len(other._weights) != _DIM:
+            raise PumpLossAccumError("adopted weights must have length 4")
+        self._weights = tuple(other._weights)
+        self._calibration_epoch = other._calibration_epoch
+        self._step_index = other._step_index
+        self._pending = dict(other._pending)

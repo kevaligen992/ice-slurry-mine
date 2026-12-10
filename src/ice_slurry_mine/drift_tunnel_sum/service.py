@@ -205,3 +205,18 @@ class DriftTunnelLedger:
             calibration_epoch=self._calibration_epoch,
             retracted_count=len(self._retracted_ids),
         )
+
+    def clone(self) -> "DriftTunnelLedger":
+        """Return an independent copy for transactional staging before commit."""
+        other = DriftTunnelLedger(self._shift_id, calibration_epoch=self._calibration_epoch)
+        other._by_id = dict(self._by_id)
+        other._retracted_ids = set(self._retracted_ids)
+        return other
+
+    def adopt(self, other: "DriftTunnelLedger") -> None:
+        """Overwrite this ledger with another's committed contents."""
+        if other._shift_id != self._shift_id:
+            raise DriftSumError("Cannot adopt a ledger for a different shift")
+        self._calibration_epoch = other._calibration_epoch
+        self._by_id = dict(other._by_id)
+        self._retracted_ids = set(other._retracted_ids)

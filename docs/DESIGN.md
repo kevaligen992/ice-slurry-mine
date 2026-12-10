@@ -47,6 +47,8 @@ No circular imports exist, and no shared utility grab-bag module is used.
 ### 3.4 Shift-Boundary Gradient Accumulation (`pump_loss_accum`)
 - Per-segment cooling-loss ridge gradients are accumulated in 30-digit `Decimal` inside `PumpLossAccumulator` across arbitrary microbatch splits.
 - Global L2 norm capping (`clip_l2_vector`) and inverse-time shift learning-rate decay execute strictly once at `apply_shift_step`, preserving exact equivalence between microbatch and full-pass weight updates.
+- The decay cursor (`step_index`) is a persisted business step counter, not the epoch counter: empty/padded batches and retraction-adjusted epochs do not consume a decay step, so the schedule stays aligned with the number of real weight updates and resumes identically after restart.
+- `clone()`/`adopt()` let the pipeline stage a step and publish it only after the ledger commit succeeds.
 - Calibration-epoch fencing rejects stale microbatch commits (`StaleEpochError`).
 
 ### 3.5 Ice-Plug Quarantine and Safe Pressure Weighting (`blockage_guard`)
@@ -56,9 +58,21 @@ No circular imports exist, and no shared utility grab-bag module is used.
 
 ### 3.6 SQLite WAL Optimistic Concurrency and Rollback Isolation (`cooling_ckpt_repo`)
 - Writes execute inside explicit `BEGIN IMMEDIATE` transactions with `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, and `PRAGMA busy_timeout=5000`.
+- Concurrency is **connection-per-thread**: a shared `sqlite3` connection is never handed to two threads (a single connection with `check_same_thread=False` interleaves `BEGIN IMMEDIATE` and raises `cannot start a transaction within a transaction`). File-backed ledgers open one WAL connection per thread; `:memory:` ledgers share one connection under a repository lock.
 - Duplicate `batch_key` commits return idempotent replays without double counting.
-- Mismatched `expected_epoch` raises `EpochConflictError` (HTTP 409).
+- Mismatched `expected_epoch` raises `EpochConflictError` (HTTP 409). Concurrent writers on the *same* shift serialize on the WAL write lock; exactly one wins each epoch and the rest observe the conflict, while writers on *different* shifts never contend on in-memory state.
 - `rollback_to_epoch` atomically invalidates post-target epochs, batches, and blockage holds, and synchronously resets downstream `PumpLossAccumulator`, `DriftTunnelLedger`, and `BlockageGuardArbiter` so stale uncommitted microbatch buffers cannot leak across rollbacks.
+
+### 3.7 Per-Shift Isolation, Staged Publish, and Restart Resume (`pipeline`)
+- Each `shift_id` owns an independent runtime bundle (accumulator, ledger, guard) behind its own lock, so multi-level shift concurrency shares only the SQLite write step — no shared mutable ledger state can interleave.
+- Commits are **staged then published**: framing, guard assessment, microbatch accumulation, folding, and the gradient step run on *clones*; the ledger transaction commits first; only then is the committed bundle adopted. A failed or fenced commit therefore leaves live weights, decay cursor, and ledger content untouched.
+- The ledger persists, per batch, the exact per-segment `Decimal` contributions, the total cooling capacity, and the applied decay-step count. On first use of a shift after a restart the runtime is rehydrated from the committed head (weights, `applied_steps`, folded contributions, active holds), so the inverse-time decay rhythm and heat-loss totals resume bit-for-bit instead of resetting to step 0. If the process crashed after commit but before publish, the staged clone catches up to the ledger head first.
+
+### 3.8 O(1) Incremental Shift Rollups (`shift_totals`)
+- A `shift_totals` rollup row keeps the active heat-loss total, capacity total, active count, and applied-step cursor. Commit adds a batch, retraction subtracts it, and rollback repairs the rollup by refolding only the *surviving* batches. Per-commit and per-retraction work is therefore independent of the number of previously committed batches; only a rollback performs a bounded refold.
+- Late retraction and rollback totals remain exactly equal to a 30-digit `Decimal` `pairwise_decimal_sum` over the surviving segments, verified by the retraction/rollback parity probes.
+- Empty/padded batches contribute zero segments and **do not consume a decay step** or shift weights, so interleaved empty numbers cannot desynchronise the decay schedule from business steps.
+
 
 ## 4. Phase-2 Extension Opportunities
 

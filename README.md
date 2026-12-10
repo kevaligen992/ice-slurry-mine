@@ -43,7 +43,7 @@ The codebase is organized as a strict directed acyclic graph of seven independen
 | `drift_tunnel_sum` | 30-digit `Decimal` canonical pairwise binary-tree folding across mine drift tunnels and exact late-pipe retraction without floating-point residual drift. |
 | `pump_loss_accum` | Shift-boundary cooling-loss ridge gradient accumulation in 30-digit `Decimal`, global L2 norm capping, inverse-time shift decay scheduling, and calibration-epoch fencing. |
 | `blockage_guard` | Robust median/MAD ice-plug blockage detection, quarantine holds, shard attenuation, overflow/underflow-safe pressure-drop weighting, and stale-epoch rejection. |
-| `cooling_ckpt_repo` | SQLite WAL checkpoint ledger (`cooling_epochs`, `pipe_batches`, `blockage_holds`) using `BEGIN IMMEDIATE` optimistic concurrency, idempotent batch keys, late retraction, and cross-module rollback isolation. |
+| `cooling_ckpt_repo` | SQLite WAL checkpoint ledger (`cooling_epochs`, `pipe_batches`, `blockage_holds`, `shift_totals`) using `BEGIN IMMEDIATE` optimistic concurrency with connection-per-thread isolation, idempotent batch keys, O(1) incremental shift rollups, late retraction, restart-resume decay cursor, and cross-module rollback isolation. |
 | `chill_parity_check` | Automated parity probing across single-item, microbatch, full-pass, shuffled, multi-tunnel, and padded topologies, `tracemalloc` O(N) memory linearity verification, and fault replay. |
 
 ## HTTP API

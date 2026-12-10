@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ice_slurry_mine.blockage_guard.contracts import (
     BlockageAssessment,
@@ -188,3 +188,23 @@ class BlockageGuardArbiter:
                 removed += 1
         self._calibration_epoch = target_epoch
         return removed
+
+    def clone_at_epoch(self, epoch: int) -> "BlockageGuardArbiter":
+        """Return a fresh arbiter fenced at ``epoch`` for transactional staging."""
+        return BlockageGuardArbiter(config=self._config, calibration_epoch=epoch)
+
+    def holds_by_reading(self) -> Dict[str, QuarantinedPipeHold]:
+        """Return active holds keyed by reading ID (latest hold wins)."""
+        latest: Dict[str, QuarantinedPipeHold] = {}
+        for hold in sorted(self._active_holds.values(), key=lambda h: h.calibration_epoch):
+            latest[hold.reading_id] = hold
+        return latest
+
+    def restore_holds(self, holds: Iterable[QuarantinedPipeHold], calibration_epoch: Optional[int] = None) -> None:
+        """Repopulate holds (restart/rollback recovery) without re-evaluating readings."""
+        for hold in holds:
+            self._active_holds[hold.hold_id] = hold
+        if calibration_epoch is not None:
+            if calibration_epoch < 0:
+                raise BlockageGuardError("calibration_epoch must be non-negative")
+            self._calibration_epoch = calibration_epoch

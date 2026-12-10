@@ -123,7 +123,14 @@ def run_fault_replay_command() -> Dict[str, Any]:
         },
         "memory_linearity": asdict(memory),
         "faults": asdict(faults),
-        "overall_ok": parity.all_matched and memory.is_linear_bounded and faults.all_faults_passed,
+        "overall_ok": (
+            parity.all_matched
+            and memory.is_linear_bounded
+            and faults.all_faults_passed
+            and faults.concurrent_multishift_isolated
+            and faults.restart_resume_parity
+            and faults.empty_batch_decay_stable
+        ),
     }
 
 

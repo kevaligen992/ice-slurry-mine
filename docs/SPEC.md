@@ -67,15 +67,18 @@ Rolls back epochs, pipe batches, and blockage holds minted after `target_epoch`,
 
 ## 3. SQLite WAL Tables
 
-1. `cooling_epochs(shift_id, calibration_epoch, model_weights_json, total_heat_loss_dec, active_segment_count, status, updated_at)`
-2. `pipe_batches(batch_key, shift_id, calibration_epoch, tunnel_id, reading_ids_json, heat_loss_dec, model_weights_json, active_count, retracted, created_at)`
+1. `cooling_epochs(shift_id, calibration_epoch, model_weights_json, total_heat_loss_dec, active_segment_count, status, updated_at, applied_steps)`
+2. `pipe_batches(batch_key, shift_id, calibration_epoch, tunnel_id, reading_ids_json, heat_loss_dec, capacity_dec, contributions_json, model_weights_json, active_count, retracted, created_at, step_applied)`
 3. `blockage_holds(hold_id, shift_id, calibration_epoch, reading_id, tunnel_id, pipe_segment_id, reason, pressure_drop_kpa, attenuation_factor, status, created_at)`
+4. `shift_totals(shift_id, total_heat_loss_dec, total_capacity_dec, active_segment_count, applied_steps, updated_at)` — O(1) incremental rollup used by commit/retraction; repaired by refolding surviving batches on rollback.
+
+`applied_steps` / `step_applied` persist the inverse-time decay cursor so a restarted process resumes the exact same decay rhythm; `contributions_json` persists exact per-segment `Decimal` contributions so restart and rollback rebuild the fold ledger bit-for-bit.
 
 ## 4. CLI Subcommands
 
 - `python3 -m ice_slurry_mine.cli demo`: executes sample shift commit and parity probe; prints structured JSON.
 - `python3 -m ice_slurry_mine.cli bench --items 240 --batches 6`: prints `throughput_items_per_sec`, `p95_ms`, and `peak_memory_kb`.
-- `python3 -m ice_slurry_mine.cli fault-replay`: prints topology parity, `tracemalloc` linearity ratio, and fault replay pass flags.
+- `python3 -m ice_slurry_mine.cli fault-replay`: prints topology parity, `tracemalloc` linearity ratio, multi-shift concurrency isolation, restart-resume parity, empty-batch decay stability, and fault replay pass flags.
 - `python3 -m ice_slurry_mine.cli serve --host 127.0.0.1 --port 8080 --db-path :memory:`: runs the HTTP server.
 
 ## 5. Phase-2 Specification Notes

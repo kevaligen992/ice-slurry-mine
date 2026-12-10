@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 import random
 import tracemalloc
+from dataclasses import asdict
 from typing import Dict, List, Sequence, Tuple
 
 from ice_slurry_mine.blockage_guard.service import BlockageGuardArbiter
@@ -22,7 +23,11 @@ from ice_slurry_mine.drift_tunnel_sum.service import (
     fold_tunnel_rollups,
 )
 from ice_slurry_mine.pump_loss_accum.contracts import StaleEpochError
-from ice_slurry_mine.pump_loss_accum.service import DEFAULT_WEIGHTS, PumpLossAccumulator
+from ice_slurry_mine.pump_loss_accum.service import (
+    DEFAULT_WEIGHTS,
+    PumpLossAccumulator,
+    scheduled_learning_rate,
+)
 from ice_slurry_mine.shaft_pipe_frames.contracts import (
     FramedPipeSlice,
     PipeSegmentReading,
@@ -406,4 +411,172 @@ def run_fault_replay_suite() -> FaultReplayReport:
             "retracted_total_heat_loss_dec": retract_res.recomputed_heat_loss_dec,
             "rolled_back_target_epoch": rb.target_epoch,
         },
+        concurrent_multishift_isolated=_run_concurrent_isolation_probe(),
+        restart_resume_parity=_run_restart_resume_probe(),
+        empty_batch_decay_stable=_run_empty_batch_decay_probe(),
+    )
+
+
+def _run_concurrent_isolation_probe(levels: int = 4, batches: int = 8) -> bool:
+    """Commit several mine levels in parallel; every shift must stay exact and isolated."""
+    import tempfile
+    import threading
+
+    from ice_slurry_mine.pipeline import CoolingAlignmentPipeline
+
+    readings, policy = generate_shift_readings(count=24, seed=4242)
+    base = {
+        "window_start_ts": policy.window_start_ts,
+        "window_cutoff_ts": policy.window_cutoff_ts,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        pipeline = CoolingAlignmentPipeline(db_path=f"{tmp}/isolation.sqlite3")
+        failures: List[BaseException] = []
+        try:
+            def worker(level: int) -> None:
+                for idx in range(batches):
+                    payload = dict(
+                        base,
+                        shift_id=f"level-{level}",
+                        batch_key=f"level-{level}-b{idx}",
+                        expected_epoch=idx,
+                        microbatch_size=2,
+                        readings=[asdict(r) for r in readings[(idx * 3) % 20 : (idx * 3) % 20 + 3]],
+                    )
+                    try:
+                        pipeline.commit_shift_payload(payload)
+                    except BaseException as exc:  # pragma: no cover - failure capture
+                        failures.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(lvl,)) for lvl in range(levels)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            if failures:
+                return False
+            for lvl in range(levels):
+                epochs = pipeline.list_epochs(f"level-{lvl}")
+                if [e["calibration_epoch"] for e in epochs] != list(range(1, batches + 1)):
+                    return False
+                head = pipeline._repo.active_head(f"level-{lvl}")
+                if head is None or head.active_segment_count != batches * 3:
+                    return False
+        finally:
+            pipeline.close()
+    return True
+
+
+def _run_restart_resume_probe() -> bool:
+    """A re-opened ledger must resume weights, totals, and decay cursor exactly."""
+    import tempfile
+
+    from ice_slurry_mine.pipeline import CoolingAlignmentPipeline
+
+    readings, policy = generate_shift_readings(count=18, seed=8)
+    base = {
+        "shift_id": policy.shift_id,
+        "window_start_ts": policy.window_start_ts,
+        "window_cutoff_ts": policy.window_cutoff_ts,
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = f"{tmp}/resume.sqlite3"
+        first = CoolingAlignmentPipeline(db_path=db_path)
+        try:
+            for idx in range(4):
+                first.commit_shift_payload(
+                    dict(
+                        base,
+                        batch_key=f"resume-b{idx}",
+                        expected_epoch=idx,
+                        microbatch_size=2,
+                        readings=[asdict(r) for r in readings[idx * 3 : idx * 3 + 3]],
+                    )
+                )
+            pre = first.list_epochs(policy.shift_id)[-1]
+        finally:
+            first.close()
+
+        second = CoolingAlignmentPipeline(db_path=db_path)
+        try:
+            resumed = second.commit_shift_payload(
+                dict(
+                    base,
+                    batch_key="resume-b4",
+                    expected_epoch=4,
+                    microbatch_size=2,
+                    readings=[asdict(r) for r in readings[12:15]],
+                )
+            )["step"]
+        finally:
+            second.close()
+
+        fresh = CoolingAlignmentPipeline(db_path=":memory:")
+        try:
+            reference_step = None
+            for idx in range(5):
+                reference_step = fresh.commit_shift_payload(
+                    dict(
+                        base,
+                        batch_key=f"resume-b{idx}",
+                        expected_epoch=idx,
+                        microbatch_size=2,
+                        readings=[asdict(r) for r in readings[idx * 3 : idx * 3 + 3]],
+                    )
+                )["step"]
+        finally:
+            fresh.close()
+
+    return (
+        resumed["weights_before"] == pre["model_weights"]
+        and resumed["weights_after"] == reference_step["weights_after"]
+        and resumed["step_index"] == reference_step["step_index"]
+        and resumed["effective_lr"] == reference_step["effective_lr"]
+    )
+
+
+def _run_empty_batch_decay_probe() -> bool:
+    """Empty/padded batches must not consume a decay step or shift weights."""
+    from ice_slurry_mine.pipeline import CoolingAlignmentPipeline
+
+    readings, policy = generate_shift_readings(count=9, seed=17)
+    base = {
+        "shift_id": policy.shift_id,
+        "window_start_ts": policy.window_start_ts,
+        "window_cutoff_ts": policy.window_cutoff_ts,
+    }
+
+    def _run(with_empties: bool) -> Tuple[dict, dict, dict]:
+        pipeline = CoolingAlignmentPipeline(db_path=":memory:")
+        try:
+            step_a = pipeline.commit_shift_payload(
+                dict(base, batch_key="empty-a", expected_epoch=0,
+                     readings=[asdict(r) for r in readings[:3]])
+            )["step"]
+            epoch = 1
+            step_empty = step_a
+            if with_empties:
+                for filler in range(2):
+                    step_empty = pipeline.commit_shift_payload(
+                        dict(base, batch_key=f"empty-f{filler}", expected_epoch=epoch, readings=[])
+                    )["step"]
+                    epoch += 1
+            step_c = pipeline.commit_shift_payload(
+                dict(base, batch_key="empty-c", expected_epoch=epoch,
+                     readings=[asdict(r) for r in readings[3:6]])
+            )["step"]
+        finally:
+            pipeline.close()
+        return step_a, step_empty, step_c
+
+    step_a, step_empty, step_c = _run(with_empties=True)
+    _ref_a, _ref_empty, ref_c = _run(with_empties=False)
+    return (
+        # Empty batches freeze weights, do not advance the decay cursor, and
+        # therefore leave the next real step bit-identical to a no-empty run.
+        step_empty["weights_after"] == step_a["weights_after"]
+        and step_empty["step_index"] == step_a["step_index"]
+        and step_c["weights_after"] == ref_c["weights_after"]
+        and step_c["step_index"] == ref_c["step_index"]
+        and step_c["effective_lr"] == scheduled_learning_rate(0.05, 0.15, step_c["step_index"] - 1)
     )

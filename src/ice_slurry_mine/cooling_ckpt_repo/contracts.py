@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 from ice_slurry_mine.blockage_guard.contracts import QuarantinedPipeHold
+from ice_slurry_mine.drift_tunnel_sum.contracts import SegmentContribution
+
+SegmentContributionPayload = SegmentContribution
 
 
 class CoolingCkptError(RuntimeError):
@@ -29,6 +32,9 @@ class BatchCommitCommand:
     model_weights: Tuple[float, float, float, float]
     active_count: int
     holds: Tuple[QuarantinedPipeHold, ...] = ()
+    capacity_dec: Optional[str] = None
+    applied_steps: Optional[int] = None
+    contributions: Tuple["SegmentContributionPayload", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -43,6 +49,7 @@ class CommitReceipt:
     model_weights: Tuple[float, float, float, float]
     idempotent_replay: bool
     holds_recorded: int
+    applied_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,7 @@ class EpochSnapshot:
     active_segment_count: int
     status: str
     updated_at: float
+    applied_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -68,6 +76,7 @@ class RetractionReceipt:
     recomputed_heat_loss_dec: str
     active_segment_count: int
     already_retracted: bool
+    applied_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -81,3 +90,4 @@ class RollbackReceipt:
     restored_heat_loss_dec: str
     invalidated_batches: int
     invalidated_holds: int
+    restored_applied_steps: int = 0
