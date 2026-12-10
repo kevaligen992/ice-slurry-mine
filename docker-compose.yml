@@ -1,0 +1,9 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18431:8080"
+    environment:
+      PYTHONPATH: /app/src
+      ICE_SLURRY_DB_PATH: /tmp/ice_slurry_mine.sqlite3
+    restart: unless-stopped
